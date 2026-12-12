@@ -16,6 +16,7 @@ import urllib.request
 USER = getpass.getuser()
 PORT_FILE = os.path.join(tempfile.gettempdir(), f"lgtm_daemon_{USER}.port")
 LGTM_GEMINI_DIR = os.path.join(tempfile.gettempdir(), f"lgtm_gemini_{USER}")
+LGTM_MODEL = os.environ.get("LGTM_MODEL", "Gemini 4 Hydrogen (Low)")
 MAX_RETRIES = 3
 
 def is_network_error(msg: str) -> bool:
@@ -980,7 +981,7 @@ def main():
                                 "--disable-slash-commands",
                                 "--input-format", "stream-json",
                                 "--output-format", "stream-json",
-                                "--model", "gemini-3.8-flash-low"
+                                "--model", LGTM_MODEL
                             ],
                             input=stream_input,
                             capture_output=True, text=True, env=eval_env, cwd=tempfile.gettempdir(), timeout=20

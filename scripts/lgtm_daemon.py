@@ -23,6 +23,7 @@ USER = getpass.getuser()
 PORT_FILE = os.path.join(tempfile.gettempdir(), f"lgtm_daemon_{USER}.port")
 LOCK_FILE = os.path.join(tempfile.gettempdir(), f"lgtm_daemon_{USER}.lock")
 LGTM_GEMINI_DIR = os.path.join(tempfile.gettempdir(), f"lgtm_gemini_{USER}")
+LGTM_MODEL = os.environ.get("LGTM_MODEL", "Gemini 4 Hydrogen (Low)")
 MAX_RETRIES = 3
 INIT_TIMEOUT = 20.0
 EVAL_TIMEOUT = 22.0
@@ -248,7 +249,7 @@ def spawn_agy() -> AgyProcess:
             "--disable-slash-commands",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
-            "--model", "gemini-3.8-flash-low"
+            "--model", LGTM_MODEL
         ],
         **kwargs,
     )
