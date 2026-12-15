@@ -101,4 +101,36 @@ $lgtmHookEntry = [ordered]@{
 $hooks | Add-Member -NotePropertyName "lgtm-hook" -NotePropertyValue $lgtmHookEntry -Force
 [System.IO.File]::WriteAllText($HooksJsonPath, (($hooks | ConvertTo-Json -Depth 10) + "`n"), $utf8NoBom)
 
+# Stop any running daemon and stale workers so upgrades take effect immediately
+$tempDir = [System.IO.Path]::GetTempPath()
+$lockFile = Join-Path $tempDir "lgtm_daemon_$env:USERNAME.lock"
+$portFile = Join-Path $tempDir "lgtm_daemon_$env:USERNAME.port"
+$geminiDir = Join-Path $tempDir "lgtm_gemini_$env:USERNAME"
+
+if (Test-Path $lockFile) {
+    try {
+        $daemonPid = [int]((Get-Content -Path $lockFile -Raw).Trim())
+        if ($daemonPid -gt 0 -and $daemonPid -ne $PID) {
+            Stop-Process -Id $daemonPid -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+
+try {
+    Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like "*lgtm_daemon.py*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch {}
+
+try {
+    $workerMarker = "--gemini_dir=$geminiDir"
+    Get-CimInstance Win32_Process -Filter "Name LIKE 'agy%'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($workerMarker, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch {}
+
+if (Test-Path $portFile) {
+    Remove-Item -Path $portFile -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "✅ LGTM installed! All run_command tool calls will now be evaluated by the LLM." -ForegroundColor Green

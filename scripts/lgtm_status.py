@@ -10,6 +10,13 @@ try:
 except ImportError:
     fcntl = None
 
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+LOCK_BYTE_OFFSET = 1048576
+
 USER = getpass.getuser()
 PORT_FILE = os.path.join(tempfile.gettempdir(), f"lgtm_daemon_{USER}.port")
 LOCK_FILE = os.path.join(tempfile.gettempdir(), f"lgtm_daemon_{USER}.lock")
@@ -36,6 +43,23 @@ def daemon_is_warm() -> bool:
             fd = os.open(LOCK_FILE, os.O_RDONLY)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except OSError:
+            return os.path.exists(PORT_FILE)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    if msvcrt is not None and os.path.exists(LOCK_FILE):
+        fd = None
+        try:
+            fd = os.open(LOCK_FILE, os.O_RDWR)
+            os.lseek(fd, LOCK_BYTE_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            os.lseek(fd, LOCK_BYTE_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             return False
         except OSError:
             return os.path.exists(PORT_FILE)

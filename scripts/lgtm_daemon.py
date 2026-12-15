@@ -13,11 +13,20 @@ import getpass
 import secrets
 import atexit
 import shutil
+import queue
+import threading
 
 try:
     import fcntl
 except ImportError:
     fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+LOCK_BYTE_OFFSET = 1048576
 
 USER = getpass.getuser()
 PORT_FILE = os.path.join(tempfile.gettempdir(), f"lgtm_daemon_{USER}.port")
@@ -140,6 +149,24 @@ def kill_stale_workers():
             )
         except Exception:
             pass
+    else:
+        try:
+            marker = f"--gemini_dir={LGTM_GEMINI_DIR}".replace("'", "''")
+            ps_cmd = (
+                "Get-CimInstance Win32_Process -Filter \"Name LIKE 'agy%'\" | "
+                f"Where-Object {{ $_.CommandLine -and $_.CommandLine.IndexOf('{marker}', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }} | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
 
 def reset_conversation_state():
     cli_dir = os.path.join(LGTM_GEMINI_DIR, "antigravity-cli")
@@ -157,6 +184,27 @@ class AgyProcess:
     def __init__(self, proc: subprocess.Popen):
         self.proc = proc
         self._buf = bytearray()
+        self._queue = None
+        self._reader_thread = None
+        if os.name == "nt" and proc.stdout is not None:
+            self._queue = queue.Queue()
+            self._reader_thread = threading.Thread(
+                target=self._nt_reader_loop,
+                daemon=True,
+            )
+            self._reader_thread.start()
+
+    def _nt_reader_loop(self):
+        try:
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    break
+                self._queue.put(line)
+        except Exception:
+            pass
+        finally:
+            self._queue.put(None)
 
     def poll(self):
         return self.proc.poll()
@@ -168,14 +216,19 @@ class AgyProcess:
 
     def readline(self, timeout: float):
         """Read one UTF-8 line with timeout. Returns (line, timed_out). Empty line + False = EOF."""
+        if self._queue is not None:
+            try:
+                raw = self._queue.get(timeout=max(0.0, timeout))
+            except queue.Empty:
+                return "", True
+            if raw is None:
+                return "", False
+            return raw.decode("utf-8", errors="replace"), False
+
         nl = self._buf.find(b"\n")
         if nl != -1:
             line = bytes(self._buf[: nl + 1])
             del self._buf[: nl + 1]
-            return line.decode("utf-8", errors="replace"), False
-
-        if os.name == "nt":
-            line = self.proc.stdout.readline()
             return line.decode("utf-8", errors="replace"), False
 
         fd = self.proc.stdout.fileno()
@@ -272,22 +325,40 @@ def spawn_agy() -> AgyProcess:
     return worker
 
 def _acquire_instance_lock():
-    if fcntl is None:
-        return None
-    flags = os.O_RDWR | os.O_CREAT
-    fd = os.open(LOCK_FILE, flags, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return False
-    try:
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
-    except OSError:
-        pass
-    return fd
+    if fcntl is not None:
+        flags = os.O_RDWR | os.O_CREAT
+        fd = os.open(LOCK_FILE, flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+        except OSError:
+            pass
+        return fd
+
+    if msvcrt is not None:
+        flags = os.O_RDWR | os.O_CREAT
+        fd = os.open(LOCK_FILE, flags, 0o600)
+        try:
+            os.lseek(fd, LOCK_BYTE_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            os.close(fd)
+            return False
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+        except OSError:
+            pass
+        return fd
+
+    return None
 
 def _write_port_file_atomic(content: str):
     tmp_dir = os.path.dirname(PORT_FILE) or tempfile.gettempdir()
@@ -360,12 +431,27 @@ def main():
                 except Exception:
                     pass
 
-    kill_stale_workers()
-
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.bind(("127.0.0.1", 0))
     port = server.getsockname()[1]
     server.listen(16)
+    server.settimeout(2.0)
+
+    script_path = os.path.abspath(__file__)
+    try:
+        st = os.stat(script_path)
+        initial_script_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        initial_script_sig = None
+
+    def script_changed() -> bool:
+        if initial_script_sig is None:
+            return False
+        try:
+            cur_st = os.stat(script_path)
+            return (cur_st.st_mtime_ns, cur_st.st_size) != initial_script_sig
+        except OSError:
+            return False
 
     auth_token = secrets.token_hex(16)
     port_content = f"{port}:{auth_token}"
@@ -394,6 +480,12 @@ def main():
                 pass
         shutil.rmtree(LGTM_GEMINI_DIR, ignore_errors=True)
         if isinstance(lock_fd, int):
+            if msvcrt is not None:
+                try:
+                    os.lseek(lock_fd, LOCK_BYTE_OFFSET, os.SEEK_SET)
+                    msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
             try:
                 os.close(lock_fd)
             except OSError:
@@ -420,7 +512,12 @@ def main():
     while True:
         conn = None
         try:
-            conn, _ = server.accept()
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                if script_changed():
+                    break
+                continue
             req = _recv_request(conn)
             if not isinstance(req, dict):
                 continue
@@ -434,19 +531,47 @@ def main():
 
             response = ""
             for attempt in range(MAX_RETRIES):
+                respawned_this_attempt = False
                 if proc is None or proc.poll() is not None:
-                    proc = spawn_agy()
-
-                try:
-                    proc.write_json_line(payload)
-                except (BrokenPipeError, OSError):
                     if proc is not None:
                         proc.stop(wait_timeout=1.0)
                     proc = spawn_agy()
-                    try:
-                        proc.write_json_line(payload)
-                    except Exception:
-                        pass
+                    respawned_this_attempt = True
+                    if proc.poll() is not None:
+                        err_msg = f"agy exited during init (code {proc.poll()})"
+                        if attempt < MAX_RETRIES - 1:
+                            proc.stop(wait_timeout=1.0)
+                            time.sleep(1.0 * (attempt + 1))
+                            continue
+                        response = json.dumps({"decision": "deny", "reason": f"API Error: {err_msg}"})
+                        break
+
+                write_failed = False
+                try:
+                    proc.write_json_line(payload)
+                except (BrokenPipeError, OSError):
+                    if not respawned_this_attempt:
+                        if proc is not None:
+                            proc.stop(wait_timeout=1.0)
+                        proc = spawn_agy()
+                        if proc.poll() is not None:
+                            write_failed = True
+                        else:
+                            try:
+                                proc.write_json_line(payload)
+                            except Exception:
+                                write_failed = True
+                    else:
+                        write_failed = True
+
+                if write_failed:
+                    err_msg = "Broken pipe writing to agy stream"
+                    if attempt < MAX_RETRIES - 1:
+                        proc.stop(wait_timeout=1.0)
+                        time.sleep(1.0 * (attempt + 1))
+                        continue
+                    response = json.dumps({"decision": "deny", "reason": f"API Error: {err_msg}"})
+                    break
 
                 raw_response = ""
                 err_msg = ""
@@ -484,9 +609,8 @@ def main():
                 if is_error and is_network_error(err_msg):
                     if attempt < MAX_RETRIES - 1:
                         proc.stop(wait_timeout=2.0)
-                        kill_stale_workers()
                         time.sleep(1.0 * (attempt + 1))
-                        proc = spawn_agy()
+                        proc = None
                         continue
                     else:
                         response = json.dumps({"decision": "deny", "reason": f"API Error: {err_msg}"})
@@ -509,10 +633,12 @@ def main():
             except Exception:
                 pass
 
+            if script_changed():
+                break
+
             count += 1
             if count >= 20:
                 proc.stop(wait_timeout=5.0)
-                kill_stale_workers()
                 reset_conversation_state()
                 proc = spawn_agy()
                 count = 0
@@ -529,6 +655,8 @@ def main():
                     conn.close()
                 except Exception:
                     pass
+
+    cleanup()
 
 if __name__ == "__main__":
     main()

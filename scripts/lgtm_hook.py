@@ -974,6 +974,16 @@ def main():
                 for attempt in range(MAX_RETRIES):
                     try:
                         stream_input = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+                        run_kwargs = {
+                            "input": stream_input,
+                            "capture_output": True,
+                            "text": True,
+                            "env": eval_env,
+                            "cwd": tempfile.gettempdir(),
+                            "timeout": 20,
+                        }
+                        if os.name == "nt":
+                            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                         result = subprocess.run(
                             [
                                 agy_bin,
@@ -983,8 +993,7 @@ def main():
                                 "--output-format", "stream-json",
                                 "--model", LGTM_MODEL
                             ],
-                            input=stream_input,
-                            capture_output=True, text=True, env=eval_env, cwd=tempfile.gettempdir(), timeout=20
+                            **run_kwargs,
                         )
                         out = result.stdout.strip()
                         err = result.stderr.strip()
