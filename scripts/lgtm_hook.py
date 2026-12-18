@@ -16,7 +16,7 @@ import urllib.request
 USER = getpass.getuser()
 PORT_FILE = os.path.join(tempfile.gettempdir(), f"lgtm_daemon_{USER}.port")
 LGTM_GEMINI_DIR = os.path.join(tempfile.gettempdir(), f"lgtm_gemini_{USER}")
-LGTM_MODEL = os.environ.get("LGTM_MODEL", "Gemini 4 Hydrogen (Low)")
+LGTM_MODEL = os.environ.get("LGTM_MODEL", "Gemini Hydrogen (Low)")
 MAX_RETRIES = 3
 
 def is_network_error(msg: str) -> bool:
